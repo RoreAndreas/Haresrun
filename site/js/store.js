@@ -1,12 +1,14 @@
 /*
  * Comptes et bibliothèque de trajets.
  *
- * Avec Supabase configuré (config.js), chaque utilisateur se connecte par
- * e-mail + mot de passe et retrouve ses trajets sur tous ses appareils ;
- * la sécurité « chacun ne voit que ses trajets » est assurée côté base
- * (Row Level Security, voir supabase/schema.sql).
+ * Entrée par la clé d'accès : la bibliothèque est celle de la clé (parcours
+ * officiels de la clé, HR.presets, + trajets enregistrés avec cette clé,
+ * table key_routes, voir supabase/key_routes.sql).
  *
- * Sans connexion, les trajets sont gardés sur l'appareil (localStorage).
+ * Entrée par un compte (Supabase, e-mail + mot de passe) : chacun retrouve
+ * ses trajets sur tous ses appareils (Row Level Security, supabase/schema.sql).
+ *
+ * Sinon, les trajets sont gardés sur l'appareil (localStorage).
  *
  * Un trajet : { id, name, distance, gain, loop, points:[{lat,lng,label}],
  *               path: polyligne encodée, source, created_at, updated_at }
@@ -60,40 +62,103 @@
     updatePassword: password => call(client.auth.updateUser({ password })),
   };
 
+  // ---------- clé d'accès ----------
+  // Les trajets enregistrés avec une clé sont ceux de la clé : toute personne
+  // qui l'a saisie les voit, sur n'importe quel appareil. Côté Supabase, la
+  // clé est envoyée dans l'en-tête « x-hares-key » ; la base ne stocke que
+  // son empreinte et ne rend que les trajets de cette empreinte
+  // (supabase/key_routes.sql). Sans cette table, repli sur l'appareil.
+  const key = { raw: LS.get('k', null), hash: LS.get('access', null) };
+  let keyClient = null;
+  function setKey(raw, hash) {
+    key.raw = raw; key.hash = hash; keyClient = null;
+    LS.set('k', raw); LS.set('access', hash);
+  }
+  function getKeyClient() {
+    if (!enabled || !key.raw) return null;
+    if (!keyClient) {
+      keyClient = window.supabase.createClient(cfg.supabaseUrl, cfg.supabaseAnonKey, {
+        global: { headers: { 'x-hares-key': key.raw } },
+        auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false, storageKey: 'haresrun-key' },
+      });
+    }
+    return keyClient;
+  }
+  const keyMissing = e => /key_routes|does not exist|schema cache|could not find/i.test(e.message || '');
+
   // ---------- bibliothèque ----------
-  const local = {
-    all: () => LS.get('library', []),
-    put(list) { LS.set('library', list); },
-  };
+  // Où vont les trajets : clé saisie → trajets de la clé ; sinon compte
+  // connecté → trajets du compte ; sinon → cet appareil.
+  const store = name => ({
+    all: () => LS.get(name, []),
+    put(list) { LS.set(name, list); },
+  });
+  const local = store('library');
+  const keyLocal = () => store('library:' + key.hash);
   const remote = () => enabled && user;
   const FIELDS = 'id,name,distance,gain,loop,points,path,source,created_at,updated_at';
+  const byDate = list => list.sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
+  let keyRemoteOff = false; // table de la clé absente : on reste sur l'appareil
 
+  /** { items, where: 'key' | 'key-device' | 'account' | 'device', warn } */
   async function list() {
-    if (remote()) return call(client.from('routes').select(FIELDS).order('updated_at', { ascending: false }));
-    return local.all().sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
+    if (key.hash) {
+      const presets = ((HR.presets && HR.presets[key.hash]) || []).map(p => ({ ...p, preset: true }));
+      const kc = !keyRemoteOff && getKeyClient();
+      if (kc) {
+        try {
+          const rows = await call(kc.from('key_routes').select(FIELDS).order('updated_at', { ascending: false }));
+          return { items: [...presets, ...rows], where: 'key' };
+        } catch (e) {
+          if (keyMissing(e)) keyRemoteOff = true;
+          return { items: [...presets, ...byDate(keyLocal().all())], where: 'key-device', warn: e.message };
+        }
+      }
+      return { items: [...presets, ...byDate(keyLocal().all())], where: 'key-device' };
+    }
+    if (remote()) return { items: await call(client.from('routes').select(FIELDS).order('updated_at', { ascending: false })), where: 'account' };
+    return { items: byDate(local.all()), where: 'device' };
   }
 
-  /** Crée ou met à jour (si `r.id` existe déjà dans la bibliothèque courante). */
-  async function save(r) {
-    const now = new Date().toISOString();
-    const row = { name: r.name, distance: r.distance, gain: r.gain ?? null, loop: !!r.loop, points: r.points, path: r.path, source: r.source || null, updated_at: now };
-    if (remote()) {
-      if (r.id && !String(r.id).startsWith('local-')) {
-        const rows = await call(client.from('routes').update(row).eq('id', r.id).select(FIELDS));
-        if (rows.length) return rows[0];
-      }
-      const rows = await call(client.from('routes').insert(row).select(FIELDS));
-      return rows[0];
+  async function saveTo(c, table, row, id) {
+    if (id && !String(id).startsWith('local-') && !String(id).startsWith('preset-')) {
+      const rows = await call(c.from(table).update(row).eq('id', id).select(FIELDS));
+      if (rows.length) return rows[0];
     }
-    const all = local.all();
-    const i = r.id ? all.findIndex(x => x.id === r.id) : -1;
-    const rec = { ...row, id: i >= 0 ? r.id : 'local-' + uid(), created_at: i >= 0 ? all[i].created_at : now };
+    return (await call(c.from(table).insert(row).select(FIELDS)))[0];
+  }
+  function saveLocal(st, row, id) {
+    const all = st.all(), now = row.updated_at;
+    const i = id ? all.findIndex(x => x.id === id) : -1;
+    const rec = { ...row, id: i >= 0 ? id : 'local-' + uid(), created_at: i >= 0 ? all[i].created_at : now };
     if (i >= 0) all[i] = rec; else all.push(rec);
-    local.put(all);
+    st.put(all);
     return rec;
   }
 
+  /** Crée ou met à jour (si `r.id` existe déjà dans la bibliothèque courante). Rend { rec, where }. */
+  async function save(r) {
+    const now = new Date().toISOString();
+    const row = { name: r.name, distance: r.distance, gain: r.gain ?? null, loop: !!r.loop, points: r.points, path: r.path, source: r.source || null, updated_at: now };
+    if (key.hash) {
+      const kc = !keyRemoteOff && getKeyClient();
+      if (kc) {
+        try { return { rec: await saveTo(kc, 'key_routes', row, r.id), where: 'key' }; }
+        catch (e) { if (!keyMissing(e)) throw e; keyRemoteOff = true; }
+      }
+      return { rec: saveLocal(keyLocal(), row, r.id), where: 'key-device' };
+    }
+    if (remote()) return { rec: await saveTo(client, 'routes', row, r.id), where: 'account' };
+    return { rec: saveLocal(local, row, r.id), where: 'device' };
+  }
+
   async function remove(id) {
+    if (String(id).startsWith('preset-')) throw new Error('Ce parcours officiel ne peut pas être supprimé.');
+    if (key.hash) {
+      const kc = !keyRemoteOff && getKeyClient();
+      if (kc && !String(id).startsWith('local-')) return call(kc.from('key_routes').delete().eq('id', id));
+      return keyLocal().put(keyLocal().all().filter(x => x.id !== id));
+    }
     if (remote() && !String(id).startsWith('local-')) return call(client.from('routes').delete().eq('id', id));
     local.put(local.all().filter(x => x.id !== id));
   }
@@ -109,8 +174,10 @@
   }
 
   HR.store = {
-    enabled, init, onAuth, auth, list, save, remove, importLocal,
+    enabled, init, onAuth, auth, list, save, remove, importLocal, setKey,
     localCount: () => local.all().length,
     get user() { return user; },
+    get keyHash() { return key.hash; },
+    get hasRawKey() { return !!key.raw; },
   };
 })();

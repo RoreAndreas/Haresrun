@@ -7,10 +7,11 @@ Appli web de course à pied, sombre et épurée, pensée pour le téléphone :
   des rues).
 - **Suivre** un trajet avec le GPS : position sur le tracé, distance faite et
   restante, alerte si on sort du parcours.
-- **Partager** un trajet par un simple lien, que n'importe qui peut ouvrir et
-  suivre, sans compte.
-- **Mes trajets** : bibliothèque des trajets enregistrés, liée au compte de
-  chacun (e-mail + mot de passe).
+- **Partager** un trajet par un simple lien : tout le monde peut l'ouvrir et
+  le voir ; pour le suivre, il suffit d'entrer la clé d'accès.
+- **Mes trajets** : bibliothèque des trajets enregistrés, liée à la **clé
+  d'accès** saisie (ou au compte, pour qui se connecte par e-mail), avec les
+  parcours officiels de la clé, comme le **semi-marathon Kaydan 2026**.
 - Distance, dénivelé, **allure** à tenir pour le temps prévu, **image PNG**
   du trajet.
 
@@ -29,12 +30,14 @@ haresrun/
 │   │   ├── genclient.js   lien entre l'interface et le worker
 │   │   ├── streets.js     réseau des rues : tuiles de la carte, Overpass, cache
 │   │   ├── follow.js      suivi GPS d'un trajet
-│   │   ├── store.js       comptes et bibliothèque (Supabase ou appareil)
+│   │   ├── store.js       clé, comptes et bibliothèque (Supabase ou appareil)
+│   │   ├── presets.js     parcours officiels, par clé (semi-marathon Kaydan)
 │   │   ├── services.js    itinéraires, altitudes, recherche d'adresses
 │   │   ├── poster.js      image PNG (1080 × 1350)
 │   │   └── util.js        outils communs
 │   └── vendor/            MapLibre GL 4.7.1 (BSD), supabase-js 2.45.4 (MIT)
-├── supabase/schema.sql    table des trajets et règles d'accès
+├── supabase/schema.sql    table des trajets des comptes et règles d'accès
+├── supabase/key_routes.sql table des trajets des clés et règles d'accès
 └── serve.py               aperçu local
 ```
 
@@ -54,26 +57,51 @@ l'arrivée d'un suivi GPS.
 L'appli s'ouvre sur un écran d'entrée : **se connecter** (ou créer un
 compte), ou saisir la **clé d'accès**.
 
-| | Sans compte (clé d'accès) | Avec un compte |
-|---|---|---|
-| Tracer, générer, suivre ses trajets | oui | oui |
-| Mes trajets | sur cet appareil seulement (perdus si on efface les données du navigateur) | en ligne, sur tous ses appareils |
-| Partager un trajet | non | oui |
-| Ouvrir un lien partagé | oui, pour le voir | oui |
-| Suivre un trajet partagé | non | oui |
+Pour l'instant, **la clé suffit** : pas besoin de compte pour partager ni
+pour suivre.
 
-Sans compte ni clé, un lien partagé s'ouvre quand même, en consultation :
-le trajet s'affiche, mais pour le suivre ou l'enregistrer il faut se
-connecter (le suivi démarre aussitôt après la connexion).
+| | Avec la clé | Avec un compte | Sans rien |
+|---|---|---|---|
+| Tracer, générer, suivre ses trajets | oui | oui | non (écran d'entrée) |
+| Mes trajets | ceux de la clé : en ligne, visibles par toutes les personnes qui ont saisi la clé, sur tous leurs appareils | ceux du compte, en ligne | — |
+| Parcours officiels (semi-marathon Kaydan…) | oui, ceux de la clé | non | — |
+| Partager un trajet | oui | oui | — |
+| Ouvrir un lien partagé | oui | oui | oui, pour le voir |
+| Suivre un trajet partagé | oui | oui | après avoir entré la clé |
+
+Sans clé, un lien partagé s'ouvre quand même, en consultation : le trajet
+s'affiche, mais pour le suivre ou l'enregistrer il faut entrer la clé (le
+suivi démarre aussitôt après).
+
+La bibliothèque d'une clé est partagée par tous ceux qui la connaissent :
+chacun y voit, enregistre et peut supprimer des trajets. Les parcours
+officiels, eux, sont dans le code (`site/js/presets.js`) : on peut les
+suivre ou en enregistrer une copie, pas les supprimer.
 
 La clé est vérifiée par son empreinte SHA-256 (elle n'apparaît pas en
 clair dans le code) et reste mémorisée sur l'appareil. C'est un verrou
 d'interface : le code d'un site web étant public, il décourage l'accès
-sans être une protection forte. Les trajets enregistrés, eux, sont
-protégés par les règles Supabase. Pour changer la clé : calculer
-l'empreinte de la nouvelle
-(`node -e "console.log(require('crypto').createHash('sha256').update('NOUVELLE_CLE').digest('hex'))"`)
-et la mettre dans `KEY_HASH` (`site/js/app.js`).
+sans être une protection forte (une clé de 6 chiffres se devine en
+essayant toutes les combinaisons ; pour la bibliothèque en ligne, mieux
+vaut une clé plus longue). Côté Supabase, la table `key_routes` ne rend
+que les trajets de la clé envoyée avec chaque requête. Pour changer la
+clé : calculer l'empreinte de la nouvelle
+(`node -e "console.log(require('crypto').createHash('sha256').update('NOUVELLE_CLE').digest('hex'))"`),
+la mettre dans `KEY_HASH` (`site/js/app.js`) et comme clé de `HR.presets`
+(`site/js/presets.js`). Les trajets enregistrés avec l'ancienne clé restent
+liés à l'ancienne.
+
+### Semi-marathon Kaydan 2026
+
+Parcours officiel de 21,0975 km (certifié World Athletics – AIMS), du
+**RTI – Radio Côte d'Ivoire** (Plateau) au **Palais des Sports** de
+Treichville, avec les points de passage de la carte officielle :
+pharmacie du Longchamp, Bibliothèque nationale, feu AIP, place de la
+République, pont Félix-Houphouët-Boigny, boulevard de Marseille (Drocolor),
+collège Notre-Dame d'Afrique (Biétry), avenue Vanié Bi Tra, Zone 4, Centre
+artisanal. Le tracé est reconstitué d'après la carte officielle, rue par
+rue (il est indicatif) ; distances et suivi GPS se règlent sur la distance
+officielle.
 
 ## Lancer
 
@@ -94,7 +122,9 @@ trajets partout.
    une région proche, par ex. `West EU`). Le plan gratuit suffit.
 2. **SQL Editor → New query** : coller le contenu de `supabase/schema.sql`,
    puis **Run**. Cela crée la table des trajets et les règles qui ne
-   laissent chacun voir que les siens.
+   laissent chacun voir que les siens. Puis, de même, coller et exécuter
+   `supabase/key_routes.sql` : la bibliothèque en ligne des clés (sans
+   elle, les trajets d'une clé restent sur l'appareil).
 3. **Authentication → URL Configuration** : dans *Site URL*, mettre
    l'adresse du site publié (par ex. `https://haresrun.pages.dev`), et
    l'ajouter aussi dans *Redirect URLs* avec `http://localhost:8000`. C'est
@@ -141,8 +171,8 @@ envois par heure : pour un vrai lancement, brancher un service d'envoi
   lire le GPS que page ouverte et écran allumé : téléphone verrouillé, le
   suivi s'arrête (il faudrait une appli mobile installée pour ça).
 - **Partager** : tout le trajet tient dans le lien (après `#`). Rien n'est
-  envoyé à un serveur ; la personne qui l'ouvre peut le suivre ou
-  l'enregistrer.
+  envoyé à un serveur ; la personne qui l'ouvre le voit, et avec la clé
+  peut le suivre ou l'enregistrer.
 
 ## Services utilisés (gratuits, sans clé)
 

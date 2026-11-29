@@ -440,14 +440,18 @@
   let autoCenter = true, followCum = null;
   function startFollow() {
     if (!route) return toast('Trace ou charge d’abord un trajet.');
-    // suivre un trajet reçu par lien est réservé aux comptes
-    if ((viewer || (state.fixed && state.fixed.shared && state.fixed.sig === sig())) && !HR.store.user) {
-      return requireLogin('Connecte-toi (ou crée un compte) pour suivre ce trajet.', startFollow);
+    // suivre un trajet reçu par lien demande la clé (ou un compte)
+    if ((viewer || (state.fixed && state.fixed.shared && state.fixed.sig === sig())) && !hasAccess()) {
+      return requireAccess('Entre la clé d’accès pour suivre ce trajet.', startFollow);
     }
     document.body.classList.add('is-following');
     $('#follow-ui').hidden = false;
     autoCenter = true;
     followCum = cumulative(route.path);
+    // parcours officiel : distance certifiée ≠ longueur du tracé dessiné →
+    // les distances affichées suivent la distance officielle
+    const geo = followCum[followCum.length - 1] || 1;
+    const k = route.distance && Math.abs(route.distance / geo - 1) > 0.01 ? route.distance / geo : 1;
     setStatus('En attente du GPS…', '');
     $('#f-hares').hidden = true;
     $('#f-rem').textContent = fmt.km(route.distance);
@@ -456,16 +460,16 @@
     HR.follow.start(route.path, {
       onUpdate: s => {
         MV.setMe(s.pos);
-        $('#f-rem').textContent = fmt.km(s.remaining);
-        $('#f-done').textContent = fmt.km(s.progress);
+        $('#f-rem').textContent = fmt.km(s.remaining * k);
+        $('#f-done').textContent = fmt.km(s.progress * k);
         $('#f-time').textContent = fmt.dur(s.elapsed);
-        $('#f-pace').textContent = fmt.pace(s.pace);
+        $('#f-pace').textContent = fmt.pace(s.pace == null ? null : s.pace / k);
         MV.setDone(donePath(s.progress));
         if (s.offRoute) setStatus(s.offBy != null ? `Hors parcours — ${Math.round(s.offBy)} m` : 'Hors parcours', 'is-off');
         else if (s.remaining > 30) setStatus(s.progress < 20 ? 'Sur le parcours — c’est parti !' : 'Sur le parcours', 'is-ok');
         if (autoCenter) MV.map.easeTo({ center: [s.pos.lng, s.pos.lat], duration: 600 });
       },
-      onFinish: s => { setStatus(`Arrivée ! ${fmt.km(s.progress)} km en ${fmt.dur(s.elapsed)}`, 'is-done'); $('#f-hares').hidden = false; },
+      onFinish: s => { setStatus(`Arrivée ! ${fmt.km(s.progress * k)} km en ${fmt.dur(s.elapsed)}`, 'is-done'); $('#f-hares').hidden = false; },
       onError: err => setStatus(geoError(err), 'is-off'),
     });
   }
@@ -509,8 +513,8 @@
   }
   async function share() {
     if (!route) return toast('Pas encore de trajet à partager.');
-    // partager est réservé aux comptes
-    if (!HR.store.user) return requireLogin('Crée un compte ou connecte-toi pour partager tes trajets.', share);
+    // partager demande la clé (ou un compte)
+    if (!hasAccess()) return requireAccess('Entre la clé d’accès pour partager tes trajets.', share);
     const url = shareLink(), title = state.name || `Trajet de ${fmt.km(route.distance)} km`;
     if (navigator.share) {
       try { await navigator.share({ title: `HARES RUN — ${title}`, text: `${title} (${fmt.km(route.distance)} km)`, url }); return; } catch (e) { if (e.name === 'AbortError') return; }
@@ -545,18 +549,17 @@
   function openSave() {
     if (!route) return toast('Pas encore de trajet à enregistrer.');
     $('#save-name').value = state.name || `Trajet de ${fmt.km1(route.distance)} km`;
-    $('#save-where').textContent = HR.store.user ? 'Dans ton compte.' : HR.store.enabled
-      ? 'Sur cet appareil. Connecte-toi pour retrouver tes trajets partout.' : 'Sur cet appareil.';
+    $('#save-where').textContent = whereText(HR.store.keyHash ? 'key' : HR.store.user ? 'account' : 'device', true);
     $('#save-dialog').showModal();
   }
   async function doSave(e) {
     e.preventDefault();
     const name = $('#save-name').value.trim() || 'Trajet';
     try {
-      const rec = await HR.store.save(currentRecord(name));
+      const { rec, where } = await HR.store.save(currentRecord(name));
       state.savedId = rec.id; state.name = name; save();
       $('#save-dialog').close();
-      toast(HR.store.user ? 'Trajet enregistré dans ton compte.' : 'Trajet enregistré sur cet appareil.');
+      toast(where === 'key' ? 'Trajet enregistré avec ta clé.' : where === 'account' ? 'Trajet enregistré dans ton compte.' : 'Trajet enregistré sur cet appareil.');
     } catch (err) { toast(err.message, 6000); }
   }
   function miniature(path) {
@@ -568,28 +571,43 @@
     const d = xy.map(([x, y], i) => `${i ? 'L' : 'M'}${(23 + (x - (x0 + x1) / 2) * k).toFixed(1)} ${(23 + (y - (y0 + y1) / 2) * k * 180 / Math.PI).toFixed(1)}`).join('');
     return `<svg viewBox="0 0 46 46"><path d="${d}" fill="none" stroke="${COLORS.route}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/></svg>`;
   }
+  function whereText(where, saving) {
+    if (where === 'key') return saving ? 'Avec ta clé : visible par toutes les personnes qui ont cette clé, sur tous leurs appareils.'
+      : 'Trajets de la clé : visibles par toutes les personnes qui l’ont saisie.';
+    if (where === 'key-device') return 'Trajets de la clé gardés sur cet appareil (la bibliothèque en ligne de la clé n’est pas encore activée).';
+    if (where === 'account') return saving ? 'Dans ton compte.' : `Trajets de ${HR.store.user.email}.`;
+    return HR.store.enabled ? (saving ? 'Sur cet appareil. Connecte-toi pour retrouver tes trajets partout.' : 'Trajets gardés sur cet appareil. Connecte-toi pour les retrouver partout.')
+      : saving ? 'Sur cet appareil.' : 'Trajets gardés sur cet appareil.';
+  }
   async function openLibrary() {
     const dlg = $('#library-dialog'), ul = $('#library-list');
-    $('#library-where').textContent = HR.store.user ? `Trajets de ${HR.store.user.email}.`
-      : HR.store.enabled ? 'Trajets gardés sur cet appareil. Connecte-toi pour les retrouver partout.' : 'Trajets gardés sur cet appareil.';
+    $('#library-where').textContent = '';
     const n = HR.store.localCount(), imp = $('#import-btn');
-    imp.hidden = !(HR.store.user && n);
+    imp.hidden = !(HR.store.user && !HR.store.keyHash && n);
     imp.textContent = `Ajouter à mon compte les ${n} trajet${n > 1 ? 's' : ''} de cet appareil`;
     ul.innerHTML = '<li class="empty">Chargement…</li>';
     if (!dlg.open) dlg.showModal();
     let list;
-    try { list = await HR.store.list(); } catch (e) { ul.innerHTML = `<li class="empty">${esc(e.message)}</li>`; return; }
+    try {
+      const res = await HR.store.list();
+      list = res.items;
+      $('#library-where').textContent = whereText(res.where);
+      if (res.warn) console.warn('Bibliothèque de la clé :', res.warn);
+    } catch (e) { ul.innerHTML = `<li class="empty">${esc(e.message)}</li>`; return; }
     if (!list.length) { ul.innerHTML = '<li class="empty"><i class="hares hares--stand hares--x4" aria-hidden="true"></i>Aucun trajet enregistré pour l’instant.<br>Trace ou génère un trajet, puis « Enregistrer ».</li>'; return; }
     ul.innerHTML = '';
     list.forEach(r => {
       const li = document.createElement('li');
+      if (r.preset) li.className = 'is-preset';
+      const meta = r.preset ? `<span class="lib-badge">Officiel</span> ${fmt.km(r.distance)} km · ${esc(r.points[0].label)} → ${esc(r.points[r.points.length - 1].label)}`
+        : `${fmt.km(r.distance)} km${r.loop ? ' · boucle' : ''} · ${fmt.date(r.updated_at || r.created_at)}`;
       li.innerHTML = `${miniature(r.path)}
-        <div class="lib-main"><b>${esc(r.name)}</b><span class="muted small">${fmt.km(r.distance)} km${r.loop ? ' · boucle' : ''} · ${fmt.date(r.updated_at || r.created_at)}</span></div>
-        <div class="lib-acts"><button class="btn" data-a="follow">Suivre</button><button class="btn" data-a="del" aria-label="Supprimer">×</button></div>`;
+        <div class="lib-main"><b>${esc(r.name)}</b><span class="muted small">${meta}</span></div>
+        <div class="lib-acts"><button class="btn" data-a="follow">Suivre</button>${r.preset ? '' : '<button class="btn" data-a="del" aria-label="Supprimer">×</button>'}</div>`;
       const open = async () => { dlg.close(); await loadRoute({ ...r, id: r.id }); };
       li.querySelector('.lib-main').onclick = open;
       li.querySelector('[data-a="follow"]').onclick = async () => { await open(); startFollow(); };
-      li.querySelector('[data-a="del"]').onclick = async () => {
+      if (!r.preset) li.querySelector('[data-a="del"]').onclick = async () => {
         if (!confirm(`Supprimer « ${r.name} » ?`)) return;
         try { await HR.store.remove(r.id); if (state.savedId === r.id) { state.savedId = null; save(); } li.remove(); }
         catch (e) { toast(e.message); }
@@ -752,7 +770,7 @@
       forgot,
       'sign-out': async () => { try { await HR.store.auth.signOut(); $('#account-dialog').close(); } catch (e) { toast(e.message); } },
       'shared-follow': () => { $('#shared-dialog').close(); startFollow(); },
-      'shared-save': () => { $('#shared-dialog').close(); viewer ? requireLogin('Connecte-toi pour enregistrer ce trajet.', openSave) : openSave(); },
+      'shared-save': () => { $('#shared-dialog').close(); viewer ? requireAccess('Entre la clé d’accès pour enregistrer ce trajet.', openSave) : openSave(); },
       'gate-back': () => { $('#gate').hidden = true; document.body.classList.remove('is-locked'); afterLogin = null; },
     };
     document.addEventListener('click', e => {
@@ -796,7 +814,9 @@
   // SHA-256. C'est un verrou d'interface (le code du site reste public), pas
   // une protection des données — celle-ci vient des règles Supabase.
   const KEY_HASH = '87a8f9d27759d2c3b7fc72d30b7207bd035a0d69a1ff84c1e2de227551f37500';
-  const hasKeyAccess = () => LS.get('access') === KEY_HASH;
+  // la clé elle-même est gardée : c'est elle qui ouvre la bibliothèque de la clé
+  const hasKeyAccess = () => HR.store.keyHash === KEY_HASH && HR.store.hasRawKey;
+  const hasAccess = () => hasKeyAccess() || !!HR.store.user;
   let grantAccess;
   const accessGranted = new Promise(r => { grantAccess = r; });
   let gateMode = 'in';
@@ -822,8 +842,8 @@
   }
 
   // ---------- consultation d'un lien partagé, sans compte ----------
-  // Sans compte (ni clé), un lien partagé montre le trajet sur la carte,
-  // sans rien d'autre : pour le suivre ou l'enregistrer, il faut se connecter.
+  // Sans clé (ni compte), un lien partagé montre le trajet sur la carte,
+  // sans rien d'autre : pour le suivre ou l'enregistrer, il faut la clé.
   let viewer = false, afterLogin = null;
   function enterViewer() {
     viewer = true;
@@ -837,13 +857,14 @@
     viewer = false;
     document.body.classList.remove('is-viewer');
   }
-  /** Demande une connexion avant `next` (partager, suivre un trajet partagé…). */
-  function requireLogin(message, next) {
-    if (HR.store.user) return next();
-    if (!HR.store.enabled) return toast('Les comptes ne sont pas encore activés sur ce site.', 5000);
+  /** Demande la clé (ou une connexion) avant `next` (partager, suivre un trajet partagé…). */
+  function requireAccess(message, next) {
+    if (hasAccess()) return next();
     afterLogin = next;
-    if (viewer) openGate(message);
-    else { openAccount(); authMsg(message, 'ok'); }
+    openGate(message);
+  }
+  function runAfterLogin() {
+    if (afterLogin) { const next = afterLogin; afterLogin = null; setTimeout(next, 400); }
   }
   function gateMsg(text, kind = 'error') {
     const m = $('#gate-msg');
@@ -883,10 +904,14 @@
       e.preventDefault();
       const msg = $('#gate-key-msg');
       if (!window.crypto || !crypto.subtle) { msg.hidden = false; msg.textContent = 'Ouvre le site en https:// pour utiliser la clé.'; return; }
-      if (await sha256($('#gate-key-input').value.trim()) === KEY_HASH) {
-        LS.set('access', KEY_HASH);
+      const raw = $('#gate-key-input').value.trim();
+      if (await sha256(raw) === KEY_HASH) {
+        HR.store.setKey(raw, KEY_HASH);
         msg.hidden = true;
+        $('#gate-key-input').value = '';
+        leaveViewer();
         closeGate();
+        runAfterLogin(); // l'action qui attendait la clé (suivre, partager…)
       } else {
         msg.hidden = false; msg.textContent = 'Clé incorrecte.';
         $('#gate-key-input').select();
@@ -920,8 +945,7 @@
       else if (event === 'SIGNED_IN') {
         if (viewer || !$('#gate').hidden) { leaveViewer(); closeGate(); toast(`Bienvenue, ${u.email}`); }
         else if ($('#account-dialog').open && $('#newpass-form').hidden) { $('#account-dialog').close(); toast(`Connecté : ${u.email}`); }
-        // l'action qui attendait la connexion (partager, suivre…)
-        if (afterLogin) { const next = afterLogin; afterLogin = null; setTimeout(next, 400); }
+        runAfterLogin(); // l'action qui attendait la connexion (partager, suivre…)
       } else if (event === 'SIGNED_OUT') {
         toast('Déconnecté.');
         if (!hasKeyAccess()) openGate();
@@ -952,9 +976,9 @@
       sharedShown = true;
       $('#shared-title').textContent = shared.name || 'Trajet partagé';
       $('#shared-meta').textContent = `${fmt.km(shared.distance)} km${shared.loop ? ' · boucle' : ''}`;
-      const needLogin = !HR.store.user;
-      $('#shared-note').hidden = !needLogin;
-      $('[data-action="shared-follow"]').textContent = needLogin ? 'Se connecter pour suivre' : 'Suivre ce trajet';
+      const need = !hasAccess();
+      $('#shared-note').hidden = !need;
+      $('[data-action="shared-follow"]').textContent = need ? 'Entrer la clé pour suivre' : 'Suivre ce trajet';
       $('#shared-dialog').showModal();
     };
     if (shared && viewer) showShared(); // consultation sans compte : visible tout de suite

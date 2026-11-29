@@ -286,6 +286,10 @@ body.is-following .maplibregl-ctrl-bottom-right { bottom: 76px; }
 .library .lib-main b { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .library .lib-acts { display: flex; gap: 4px; }
 .library .lib-acts .btn { min-height: 34px; padding: 6px 10px; font-size: 13px; border-radius: 11px; }
+.library li.is-preset { border-color: rgba(30, 200, 255, .45); background: rgba(30, 200, 255, .07); }
+.library .lib-main .small { display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.library li.is-preset .lib-main b, .library li.is-preset .lib-main .small { white-space: normal; }
+.lib-badge { display: inline-block; padding: 1px 6px; margin-right: 2px; border-radius: 6px; background: var(--accent); color: #001b26; font-size: 10px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; vertical-align: 1px; }
 .library .empty { color: var(--muted); flex-direction: column; text-align: center; background: none; border: 0; }
 .library .empty .hares { margin: 6px auto 10px; }
 

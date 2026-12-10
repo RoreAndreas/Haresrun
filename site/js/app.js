@@ -559,7 +559,10 @@
       const { rec, where } = await HR.store.save(currentRecord(name));
       state.savedId = rec.id; state.name = name; save();
       $('#save-dialog').close();
-      toast(where === 'key' ? 'Trajet enregistré avec ta clé.' : where === 'account' ? 'Trajet enregistré dans ton compte.' : 'Trajet enregistré sur cet appareil.');
+      if (where === 'key') toast('Trajet enregistré avec ta clé.');
+      else if (where === 'account') toast('Trajet enregistré dans ton compte.');
+      else if (where === 'key-device') toast('Trajet enregistré sur cet appareil. La bibliothèque en ligne ne répond pas : il y sera ajouté dès qu’elle répondra.', 6000);
+      else toast('Trajet enregistré sur cet appareil.');
     } catch (err) { toast(err.message, 6000); }
   }
   function miniature(path) {
@@ -574,7 +577,7 @@
   function whereText(where, saving) {
     if (where === 'key') return saving ? 'Avec ta clé : visible par toutes les personnes qui ont cette clé, sur tous leurs appareils.'
       : 'Trajets de la clé : visibles par toutes les personnes qui l’ont saisie.';
-    if (where === 'key-device') return 'Trajets de la clé gardés sur cet appareil (la bibliothèque en ligne de la clé n’est pas encore activée).';
+    if (where === 'key-device') return 'La bibliothèque en ligne de la clé ne répond pas : trajets gardés sur cet appareil, ils y seront ajoutés dès qu’elle répondra.';
     if (where === 'account') return saving ? 'Dans ton compte.' : `Trajets de ${HR.store.user.email}.`;
     return HR.store.enabled ? (saving ? 'Sur cet appareil. Connecte-toi pour retrouver tes trajets partout.' : 'Trajets gardés sur cet appareil. Connecte-toi pour les retrouver partout.')
       : saving ? 'Sur cet appareil.' : 'Trajets gardés sur cet appareil.';

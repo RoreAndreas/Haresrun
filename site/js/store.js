@@ -106,6 +106,20 @@
   const byDate = list => list.sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''));
   let keyRemoteOff = false; // table de la clé absente : on reste sur l'appareil
 
+  // Supabase qui ne répond pas ne doit jamais bloquer : 8 s au plus.
+  const withTimeout = (p, ms = 8000) => Promise.race([p,
+    new Promise((_, no) => setTimeout(() => no(new Error('Supabase ne répond pas.')), ms))]);
+  const isLocal = id => String(id || '').startsWith('local-');
+  const strip = ({ id, created_at, preset, ...r }) => r;
+
+  /** Met en ligne les trajets de la clé gardés sur l'appareil faute de réseau. */
+  async function syncKeyLocal(kc) {
+    const st = keyLocal(), pending = st.all();
+    if (!pending.length) return;
+    await withTimeout(call(kc.from('key_routes').insert(pending.map(strip))));
+    st.put([]);
+  }
+
   /** { items, where: 'key' | 'key-device' | 'account' | 'device', warn } */
   async function list() {
     if (key.hash) {
@@ -113,11 +127,13 @@
       const kc = !keyRemoteOff && getKeyClient();
       if (kc) {
         try {
-          const rows = await Promise.race([
-            call(kc.from('key_routes').select(FIELDS).order('updated_at', { ascending: false })),
-            new Promise((_, no) => setTimeout(() => no(new Error('Supabase ne répond pas.')), 8000)),
-          ]);
-          return { items: [...presets, ...rows], where: 'key' };
+          let rows = await withTimeout(call(kc.from('key_routes').select(FIELDS).order('updated_at', { ascending: false })));
+          // la base répond : on y ajoute les trajets restés sur l'appareil
+          if (keyLocal().all().length) {
+            try { await syncKeyLocal(kc); rows = await withTimeout(call(kc.from('key_routes').select(FIELDS).order('updated_at', { ascending: false }))); }
+            catch (e) { console.warn('Mise en ligne des trajets de l’appareil :', e.message); }
+          }
+          return { items: [...presets, ...byDate(keyLocal().all()), ...rows], where: 'key' };
         } catch (e) {
           if (keyMissing(e)) keyRemoteOff = true;
           return { items: [...presets, ...byDate(keyLocal().all())], where: 'key-device', warn: e.message };
@@ -125,16 +141,19 @@
       }
       return { items: [...presets, ...byDate(keyLocal().all())], where: 'key-device' };
     }
-    if (remote()) return { items: await call(client.from('routes').select(FIELDS).order('updated_at', { ascending: false })), where: 'account' };
+    if (remote()) {
+      try { return { items: await withTimeout(call(client.from('routes').select(FIELDS).order('updated_at', { ascending: false }))), where: 'account' }; }
+      catch (e) { return { items: byDate(local.all()), where: 'device', warn: e.message }; }
+    }
     return { items: byDate(local.all()), where: 'device' };
   }
 
   async function saveTo(c, table, row, id) {
-    if (id && !String(id).startsWith('local-') && !String(id).startsWith('preset-')) {
-      const rows = await call(c.from(table).update(row).eq('id', id).select(FIELDS));
+    if (id && !isLocal(id) && !String(id).startsWith('preset-')) {
+      const rows = await withTimeout(call(c.from(table).update(row).eq('id', id).select(FIELDS)));
       if (rows.length) return rows[0];
     }
-    return (await call(c.from(table).insert(row).select(FIELDS)))[0];
+    return (await withTimeout(call(c.from(table).insert(row).select(FIELDS))))[0];
   }
   function saveLocal(st, row, id) {
     const all = st.all(), now = row.updated_at;
@@ -145,31 +164,43 @@
     return rec;
   }
 
-  /** Crée ou met à jour (si `r.id` existe déjà dans la bibliothèque courante). Rend { rec, where }. */
+  /**
+   * Crée ou met à jour (si `r.id` existe déjà dans la bibliothèque courante).
+   * N'échoue jamais : si Supabase refuse ou ne répond pas, le trajet est
+   * gardé sur l'appareil (et, pour une clé, mis en ligne plus tard).
+   * Rend { rec, where, warn }.
+   */
   async function save(r) {
     const now = new Date().toISOString();
     const row = { name: r.name, distance: r.distance, gain: r.gain ?? null, loop: !!r.loop, points: r.points, path: r.path, source: r.source || null, updated_at: now };
     if (key.hash) {
       const kc = !keyRemoteOff && getKeyClient();
-      if (kc) {
+      let warn;
+      if (kc && !isLocal(r.id)) {
         try { return { rec: await saveTo(kc, 'key_routes', row, r.id), where: 'key' }; }
-        catch (e) { if (!keyMissing(e)) throw e; keyRemoteOff = true; }
+        catch (e) { warn = e.message; if (keyMissing(e)) keyRemoteOff = true; console.warn('Enregistrement en ligne :', e.message); }
       }
-      return { rec: saveLocal(keyLocal(), row, r.id), where: 'key-device' };
+      return { rec: saveLocal(keyLocal(), row, r.id), where: 'key-device', warn };
     }
-    if (remote()) return { rec: await saveTo(client, 'routes', row, r.id), where: 'account' };
+    if (remote()) {
+      try { return { rec: await saveTo(client, 'routes', row, r.id), where: 'account' }; }
+      catch (e) { console.warn('Enregistrement en ligne :', e.message); return { rec: saveLocal(local, row, r.id), where: 'device', warn: e.message }; }
+    }
     return { rec: saveLocal(local, row, r.id), where: 'device' };
   }
 
   async function remove(id) {
     if (String(id).startsWith('preset-')) throw new Error('Ce parcours officiel ne peut pas être supprimé.');
-    if (key.hash) {
-      const kc = !keyRemoteOff && getKeyClient();
-      if (kc && !String(id).startsWith('local-')) return call(kc.from('key_routes').delete().eq('id', id));
-      return keyLocal().put(keyLocal().all().filter(x => x.id !== id));
+    if (isLocal(id)) {
+      if (key.hash) keyLocal().put(keyLocal().all().filter(x => x.id !== id));
+      return local.put(local.all().filter(x => x.id !== id));
     }
-    if (remote() && !String(id).startsWith('local-')) return call(client.from('routes').delete().eq('id', id));
-    local.put(local.all().filter(x => x.id !== id));
+    if (key.hash) {
+      const kc = getKeyClient();
+      if (kc) return withTimeout(call(kc.from('key_routes').delete().eq('id', id)));
+      return;
+    }
+    if (remote()) return withTimeout(call(client.from('routes').delete().eq('id', id)));
   }
 
   /** Copie les trajets gardés sur l'appareil dans le compte connecté. */

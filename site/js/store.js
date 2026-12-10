@@ -25,14 +25,20 @@
   let user = null;
   const listeners = new Set();
 
-  async function init() {
+  // Ne bloque jamais l'appli : une session expirée que Supabase n'arrive pas
+  // à renouveler (réseau lent, serveur injoignable) le fait réessayer en
+  // boucle ; au bout de quelques secondes on continue sans compte, et la
+  // connexion se fera d'elle-même (événement SIGNED_IN) si elle aboutit.
+  async function init(timeout = 3500) {
     if (!client) return null;
-    const { data } = await client.auth.getSession();
-    user = data.session ? data.session.user : null;
     client.auth.onAuthStateChange((event, session) => {
       user = session ? session.user : null;
-      listeners.forEach(f => f(event, user));
+      if (event !== 'INITIAL_SESSION') listeners.forEach(f => f(event, user));
     });
+    const session = client.auth.getSession().then(({ data }) => data.session, () => null);
+    const s = await Promise.race([session, new Promise(r => setTimeout(() => r(undefined), timeout))]);
+    if (s === undefined) console.warn('Comptes : Supabase ne répond pas, on continue sans attendre.');
+    else user = s ? s.user : null;
     return user;
   }
   const onAuth = f => listeners.add(f);
@@ -107,7 +113,10 @@
       const kc = !keyRemoteOff && getKeyClient();
       if (kc) {
         try {
-          const rows = await call(kc.from('key_routes').select(FIELDS).order('updated_at', { ascending: false }));
+          const rows = await Promise.race([
+            call(kc.from('key_routes').select(FIELDS).order('updated_at', { ascending: false })),
+            new Promise((_, no) => setTimeout(() => no(new Error('Supabase ne répond pas.')), 8000)),
+          ]);
           return { items: [...presets, ...rows], where: 'key' };
         } catch (e) {
           if (keyMissing(e)) keyRemoteOff = true;

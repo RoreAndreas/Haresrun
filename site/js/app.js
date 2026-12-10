@@ -933,12 +933,19 @@
 
     // compte : session éventuelle, puis décision d'accès. Un lien partagé
     // s'ouvre toujours, en consultation, même sans compte.
-    const storeReady = HR.store.init().catch(e => console.warn('Comptes :', e.message)).then(() => {
-      renderAccountBtn();
+    // Avec la clé, l'appli s'ouvre tout de suite, sans attendre Supabase.
+    let decided = false;
+    const decide = () => {
+      if (decided) return;
+      decided = true;
+      try { renderAccountBtn(); } catch (e) { console.warn(e); }
       if (hasKeyAccess() || HR.store.user) closeGate();
       else if (shared) enterViewer();
       else openGate();
-    });
+    };
+    if (hasKeyAccess()) decide();
+    const storeReady = HR.store.init().catch(e => console.warn('Comptes :', e.message))
+      .then(() => { try { renderAccountBtn(); } catch (e) { console.warn(e); } decide(); });
     HR.store.onAuth((event, u) => {
       renderAccountBtn();
       if (event === 'PASSWORD_RECOVERY') { leaveViewer(); closeGate(); openAccount('newpass'); }
@@ -989,6 +996,11 @@
     else prefetchStreets();
   }
 
-  start();
+  start().catch(e => {
+    console.error(e);
+    // quoi qu'il arrive, ne jamais rester bloqué sur l'écran de chargement
+    if (document.body.classList.contains('is-booting')) { if (hasKeyAccess()) closeGate(); else openGate(); }
+  });
+  setTimeout(() => { if (document.body.classList.contains('is-booting')) { if (hasKeyAccess()) closeGate(); else openGate(); } }, 8000);
   window.HaresRun = { state, get route() { return route; }, get map() { return MV.map; }, loadRoute, shareLink };
 })();
